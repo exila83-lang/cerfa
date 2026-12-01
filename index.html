@@ -45,8 +45,9 @@ input[type=file]{display:none}
 <section>
   <div class="mute">Google Drive</div>
   <div id="root">—</div>
-  <div class="row" style="margin-top:8px"><button id="conn">Connexion Drive</button><button id="cfg">Identifiant Google…</button></div>
-  <div class="mute" style="margin-top:8px">Les PDF sont rangés dans « Archives CERFA » sur votre Drive.</div>
+  <div class="row" style="margin-top:8px"><button id="conn">Connexion Drive</button><button id="cfg">Identifiant Google…</button><button id="out" hidden>Déconnexion</button></div>
+  <div class="mute" style="margin-top:8px">Les PDF sont rangés dans « Archives CERFA » sur votre Drive, avec un tableau « Registre CERFA ».</div>
+  <a id="reg" hidden target="_blank" rel="noopener" style="display:inline-block;margin-top:8px;color:var(--acc);font-weight:600">📊 Ouvrir le registre</a>
 </section>
 
 <section>
@@ -68,6 +69,19 @@ input[type=file]{display:none}
 
   <label for="date">Date</label>
   <input type="date" id="date">
+
+  <label for="fluide">Fluide frigorigène</label>
+  <input type="text" id="fluide" list="dl-fluide" autocomplete="off" placeholder="ex : R32">
+  <datalist id="dl-fluide"><option value="R32"><option value="R410A"><option value="R134a"><option value="R407C"><option value="R404A"><option value="R454B"><option value="R290"><option value="R1234yf"></datalist>
+
+  <label for="qty">Quantité (kg)</label>
+  <input type="text" id="qty" inputmode="decimal" autocomplete="off" placeholder="ex : 12">
+
+  <label for="op">Opérateur</label>
+  <input type="text" id="op" autocomplete="off" placeholder="Nom du technicien">
+
+  <label for="rem">Remarques (facultatif)</label>
+  <input type="text" id="rem" autocomplete="off">
 </section>
 
 <section>
@@ -127,6 +141,7 @@ function update() {
 function ui() {
   $('root').textContent = !LS.gcid ? 'Identifiant Google à configurer' : token && Date.now() < tokExp ? '☁️ Connecté à Drive' : 'Touchez « Connexion Drive »';
   $('conn').disabled = !LS.gcid;
+  $('out').hidden = !(token || LS.rid || LS.sid);
 }
 const fill = (id, arr) => $(id).innerHTML = arr.map(n => `<option value="${n.replace(/"/g, '&quot;')}">`).join('');
 ['client', 'equip', 'type', 'date'].forEach(id => $(id).addEventListener('input', update));
@@ -203,15 +218,15 @@ function auth() {
     if (!window.google || !google.accounts) return rej(new Error('Connexion Google indisponible (pas de réseau ?).'));
     google.accounts.oauth2.initTokenClient({
       client_id: LS.gcid, scope: SCOPE,
-      callback: r => { if (r.error) return rej(new Error(r.error)); token = r.access_token; tokExp = Date.now() + (r.expires_in - 60) * 1000; ui(); res(token); },
+      callback: r => { if (r.error) return rej(new Error(r.error)); token = r.access_token; delete LS.chooser; tokExp = Date.now() + (r.expires_in - 60) * 1000; ui(); res(token); },
       error_callback: e => rej(new Error(e.type || 'Connexion annulée.'))
-    }).requestAccessToken({ prompt: '' });
+    }).requestAccessToken({ prompt: LS.chooser ? 'select_account' : '' });
   });
 }
 const tok = () => token && Date.now() < tokExp ? Promise.resolve(token) : auth();
 async function api(url, opt = {}) {
   const r = await fetch(url, { ...opt, headers: { Authorization: 'Bearer ' + await tok(), ...(opt.headers || {}) } });
-  if (!r.ok) throw new Error('Drive ' + r.status);
+  if (!r.ok) throw new Error('Google ' + r.status);
   return r.json();
 }
 const F = 'https://www.googleapis.com/drive/v3/files', esc = s => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
@@ -237,14 +252,36 @@ async function refreshEquips() {
 async function upload(blob, name, parent) {
   const b = 'cerfa' + Date.now();
   const body = new Blob([`--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, parents: [parent], mimeType: 'application/pdf' })}\r\n--${b}\r\nContent-Type: application/pdf\r\n\r\n`, blob, `\r\n--${b}--`]);
-  return api('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + b }, body });
+  return api('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink', { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + b }, body });
+}
+const SH = 'https://sheets.googleapis.com/v4/spreadsheets/', JSONH = { 'Content-Type': 'application/json' };
+const HEAD = ['Date', 'Client / site', 'Équipement', "Type d'intervention", 'Fluide', 'Quantité (kg)', 'Opérateur', 'Remarques', 'Fichier PDF', 'Lien Drive', 'Enregistré le'];
+function showReg() { if (LS.sid) { $('reg').href = 'https://docs.google.com/spreadsheets/d/' + LS.sid; $('reg').hidden = false; } }
+async function getSheet() {
+  if (LS.sid) return LS.sid;
+  const root = await getRoot(), f = (await kids(root, false, 'Registre CERFA'))[0];
+  const id = f ? f.id : (await api(F, { method: 'POST', headers: JSONH,
+    body: JSON.stringify({ name: 'Registre CERFA', mimeType: 'application/vnd.google-apps.spreadsheet', parents: [root] }) })).id;
+  const v = await api(`${SH}${id}/values/A1:A1`);
+  if (!v.values) await api(`${SH}${id}/values/A1:K1?valueInputOption=RAW`, { method: 'PUT', headers: JSONH, body: JSON.stringify({ values: [HEAD] }) });
+  LS.sid = id; showReg();
+  return id;
+}
+async function addRow(it) {
+  const row = [it.d, it.cr, it.er, it.t, it.f, it.q, it.o, it.r, it.name, it.link, new Date().toLocaleString('fr-FR')];
+  const go = async id => api(`${SH}${id}/values/A1:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`, { method: 'POST', headers: JSONH, body: JSON.stringify({ values: [row] }) });
+  try { await go(await getSheet()); }
+  catch (e) { if (!/404/.test(e.message)) throw e; delete LS.sid; await go(await getSheet()); }
 }
 async function send(it) {
-  const e = await folder(it.e, await folder(it.c, await getRoot()));
-  let name = it.name; const base = name.replace(/\.pdf$/, ''); let k = 2;
-  while ((await kids(e, false, name)).length) name = `${base}_${k++}.pdf`;
-  await upload(it.blob, name, e);
-  return name;
+  if (!it.up) {                                   // 1) PDF dans le bon dossier
+    const e = await folder(it.e, await folder(it.c, await getRoot()));
+    let name = it.name; const base = name.replace(/\.pdf$/, ''); let k = 2;
+    while ((await kids(e, false, name)).length) name = `${base}_${k++}.pdf`;
+    it.link = (await upload(it.blob, name, e)).webViewLink || ''; it.name = name; it.up = true;
+  }
+  await addRow(it);                               // 2) ligne dans le registre
+  return it.name;
 }
 
 /* ---------- Actions ---------- */
@@ -253,13 +290,17 @@ $('cfg').onclick = () => {
   if (v !== null) { LS.gcid = v.trim(); token = null; ui(); update(); }
 };
 $('conn').onclick = async () => {
-  try { await auth(); await refreshClients(); msg('Connecté à Drive.'); } catch (e) { msg(e.message, 1); }
+  try { await auth(); await refreshClients(); await getSheet(); msg('Connecté à Drive.'); }
+  catch (e) { msg(e.message + (/403/.test(e.message) ? ' — activez « Google Sheets API » dans la console Google Cloud.' : ''), 1); }
 };
 $('save').onclick = async () => {
   const tp = tok().catch(() => null);          // lancé tout de suite pour rester dans le geste tactile
   const it = { c: clean($('client').value), e: clean($('equip').value), name: fileName(),
+    cr: $('client').value.trim(), er: $('equip').value.trim(), d: $('date').value, t: $('type').value.trim(),
+    f: $('fluide').value.trim(), q: parseFloat($('qty').value.replace(',', '.')) || '', o: $('op').value.trim(), r: $('rem').value.trim(),
     blob: pdfFile ? new Blob([await pdfFile.arrayBuffer()], { type: 'application/pdf' }) : makePdf(pages) };
-  pages.forEach(p => URL.revokeObjectURL(p.url)); pages = []; pdfFile = null; renderPages(); update();
+  pages.forEach(p => URL.revokeObjectURL(p.url)); pages = []; pdfFile = null; renderPages();
+  ['fluide', 'qty', 'rem'].forEach(id => $(id).value = ''); update();
   try {
     if (!(await tp)) throw new Error('hors-ligne');
     const n = await send(it);
@@ -267,7 +308,7 @@ $('save').onclick = async () => {
     refreshClients().catch(() => {});
   } catch (err) {
     await qSet([...(await qGet()), it]);
-    msg('Pas de connexion : document mis en attente. Réessayez plus tard.', 1);
+    msg(`Envoi incomplet (${err.message}) : document mis en attente.`, 1);
   }
   qShow();
 };
@@ -278,11 +319,21 @@ $('flush').onclick = async () => {
   await qSet(left); qShow();
   msg(left.length ? `${left.length} document(s) toujours en attente.` : 'Tous les documents sont envoyés.', left.length);
 };
+$('out').onclick = async () => {
+  const n = (await qGet()).length;
+  if (n && !confirm(`${n} document(s) en attente seront envoyés avec le prochain compte connecté. Se déconnecter quand même ?`)) return;
+  const t = token;
+  token = null; tokExp = 0; rootId = null; delete LS.rid; delete LS.sid; LS.chooser = '1';
+  $('reg').hidden = true; fill('dl-client', []); fill('dl-equip', []);
+  if (t && window.google && google.accounts) google.accounts.oauth2.revoke(t, () => {});
+  ui(); update(); msg('Déconnecté de Google. Touchez « Connexion Drive » pour choisir un compte.');
+};
 window.addEventListener('online', qShow);
 
 /* ---------- Démarrage ---------- */
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
-ui(); update(); qShow();
+$('op').value = LS.op || ''; $('op').addEventListener('input', () => LS.op = $('op').value);
+showReg(); ui(); update(); qShow();
 </script>
 </body>
 </html>
